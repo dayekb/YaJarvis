@@ -6,14 +6,18 @@
 static unsigned int accepts; /* сколько каналов принимает карта */
 static unsigned int asked[32], asked_n;
 static int card, params;
+static const char *opened;
+static int legacy_rate_test;
 
-static int f_open(snd_pcm_t **p, const char *n, int s, int m) { (void)n; (void)s; (void)m; *p = (snd_pcm_t *)&card; return 0; }
+static int f_open(snd_pcm_t **p, const char *n, int s, int m) { opened = n; (void)s; (void)m; *p = (snd_pcm_t *)&card; return 0; }
 static int f_close(snd_pcm_t *p) { (void)p; return 0; }
 static int f_malloc(snd_pcm_hw_params_t **h) { *h = (snd_pcm_hw_params_t *)&params; return 0; }
 static void f_free(snd_pcm_hw_params_t *h) { (void)h; }
 static int f_any(snd_pcm_t *p, snd_pcm_hw_params_t *h) { (void)p; (void)h; return 0; }
 static int f_int(snd_pcm_t *p, snd_pcm_hw_params_t *h, int v) { (void)p; (void)h; (void)v; return 0; }
-static int f_rate(snd_pcm_t *p, snd_pcm_hw_params_t *h, unsigned int *r, int *d) { (void)p; (void)h; (void)r; (void)d; return 0; }
+static int f_rate(snd_pcm_t *p, snd_pcm_hw_params_t *h, unsigned int *r, int *d) { (void)p; (void)h; (void)d;
+    if (legacy_rate_test && strcmp(opened, "plug:multi_capture")) *r = 48000;
+    return 0; }
 static int f_channels(snd_pcm_t *p, snd_pcm_hw_params_t *h, unsigned int c) {
     (void)p; (void)h;
     if (asked_n < 32 && (!asked_n || asked[asked_n - 1] != c)) asked[asked_n++] = c;
@@ -80,6 +84,20 @@ int main(void) {
     eq("Лайт, динамик начинается с канала", speaker_offset(6, 4, 2), 4);
     eq("Лайт, каналов динамика", speaker_count(6, 4, 2), 2);
     eq("только микрофоны", speaker_count(4, 4, 2), 0);
+    // On the old Lite, simulate a 48 kHz-only native device and a plug
+    // accepting 16 kHz. Keep the 4 mic + 2 speaker layout.
+    vqe_legacy_output0 = 1;
+    legacy_rate_test = 1;
+    accepts = 6;
+    unsigned int channels = 0;
+    int format = 0;
+    const char *used = NULL;
+    snd_pcm_t *pcm = open_native_capture("multi_capture", 16000, 4, 2, 256, 0,
+                                         &used, &channels, &format);
+    eq("legacy plug selected", pcm && used && !strcmp(used, "plug:multi_capture"), 1);
+    eq("legacy plug channels", channels, 6);
+    eq("legacy plug speaker offset", speaker_offset(channels, 4, 2), 4);
+    if (pcm) alsa_close(pcm);
     if (!bad) puts("capture_layout: ok");
     return bad;
 }

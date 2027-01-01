@@ -82,6 +82,10 @@ static int32_t (*vqe_cfg_speakers)(void *);
 static uint32_t (*vqe_cfg_in_rate)(void *);
 static uint32_t (*vqe_cfg_out_rate)(void *);
 static int32_t (*vqe_cfg_in_chunk)(void *);
+static void *(*vqe_cfg_out_count)(void *, unsigned int, uint32_t *);
+/* Older two-argument VQE (e.g. Lite 2022) has one primary output, kind 0.
+ * Do not assume that all v2 implementations use that layout. */
+static int vqe_legacy_output0;
 
 typedef enum {
     VQE_ABI_5 = 0,      /* (cfg, models_dir, n_kv, kv, &vqe) — 2025+ libyandex_evil.so */
@@ -371,6 +375,7 @@ static int load_vqe_libs(void) {
     *(void **)&vqe_err_msg = dlsym(lib, "YandexVqeC_Error_GetMessage");
     LOAD_SYM(lib, vqe_err_free, "YandexVqeC_Error_Free");
 
+    *(void **)&vqe_cfg_out_count = dlsym(lib, "YandexVqeC_Config_GetOutputChannelCount");
     *(void **)&vqe_cfg_json_preset = dlsym(lib, "YandexVqeC_Config_CreateFromJsonPreset");
     *(void **)&vqe_get_doa = dlsym(lib, "YandexVqeC_GetDoa");
     *(void **)&vqe_get_zone = dlsym(lib, "YandexVqeC_GetCurrentActiveZone");
@@ -1217,6 +1222,7 @@ static void *init_vqe(const char *preset, const char *models_dir,
                       uint32_t *out_mics, uint32_t *out_spks,
                       uint32_t *out_in_rate, uint32_t *out_out_rate,
                       uint32_t *out_chunk) {
+    vqe_legacy_output0 = 0;
     void *cfg = NULL;
     if (verbose) {
         fprintf(stderr, "jarvis-vqe: selftest stage=cfg_preset abi=%s preset=%s\n",
@@ -1286,6 +1292,21 @@ static void *init_vqe(const char *preset, const char *models_dir,
     if (!err && vqe)
         fprintf(stderr, "jarvis-vqe: шумоподавление прошивки: %s (abi=%s)\n",
                 n_kv ? "модель загружена" : "без модели", vqe_abi_name(abi));
+    if (!err && vqe && abi == VQE_ABI_2 && vqe_cfg_out_count) {
+        uint32_t count = 0;
+        void *modern_err = vqe_cfg_out_count(cfg, 6, &count);
+        if (modern_err) {
+            vqe_err_free(modern_err);
+            count = 0;
+            void *legacy_err = vqe_cfg_out_count(cfg, 0, &count);
+            if (!legacy_err && count == 1) {
+                vqe_legacy_output0 = 1;
+                fprintf(stderr, "jarvis-vqe: legacy VQE output group 0 (single channel)\n");
+            } else if (legacy_err) {
+                vqe_err_free(legacy_err);
+            }
+        }
+    }
     vqe_cfg_free(cfg);
     if (err || !vqe) {
         log_vqe_err("YandexVqeC_Create", err);
@@ -1493,20 +1514,22 @@ static int do_selftest(const char *preset, const char *models_dir, vqe_create_ab
             free(spk_buf);
             return 3;
         }
-        const float *rp = NULL;
-        size_t rn = 0;
-        err = vqe_get_out(vqe, 1, 0, &rp, &rn);
-        if (!err && rp && rn > 0 && rn <= 4096) {
-            raw_frames = rn;
-            for (size_t i = 0; i < rn; i++) {
-                float a = fabsf(rp[i]);
-                if (a > peak_raw) peak_raw = a;
-            }
-        } else if (err && vqe_err_free) vqe_err_free(err);
+        if (!vqe_legacy_output0) {
+            const float *rp = NULL;
+            size_t rn = 0;
+            err = vqe_get_out(vqe, 1, 0, &rp, &rn);
+            if (!err && rp && rn > 0 && rn <= 4096) {
+                raw_frames = rn;
+                for (size_t i = 0; i < rn; i++) {
+                    float a = fabsf(rp[i]);
+                    if (a > peak_raw) peak_raw = a;
+                }
+            } else if (err && vqe_err_free) vqe_err_free(err);
+        }
 
         const float *vp = NULL;
         size_t vn = 0;
-        err = vqe_get_out(vqe, 6, 0, &vp, &vn);
+        err = vqe_get_out(vqe, vqe_legacy_output0 ? 0 : 6, 0, &vp, &vn);
         if (!err && vp && vn > 0 && vn <= 4096) {
             vqe_frames = vn;
             for (size_t i = 0; i < vn; i++) {
@@ -1571,7 +1594,9 @@ static int do_selftest(const char *preset, const char *models_dir, vqe_create_ab
     }
 
     // Some firmware exposes the processed channel only. It is sufficient for capture.
-    int ok = vqe_frames > 0 && (!report || (raw_frames > 0 && peak_raw > 0.01f));
+    int ok = vqe_frames > 0 && (vqe_legacy_output0
+        ? (peak_vqe > 0.00001f)
+        : (!report || (raw_frames > 0 && peak_raw > 0.01f)));
     if (report) fprintf(stderr, "jarvis-vqe: selftest stage=free\n");
     if (report) printf("{\"ok\":%s,\"abi\":\"%s\",\"preset\":\"%s\",\"mics\":%u,\"spks\":%u,\"in_rate\":%u,"
            "\"out_rate\":%u,\"chunk\":%u,\"raw_frames\":%u,\"vqe_frames\":%u,"
@@ -1811,6 +1836,8 @@ static snd_pcm_t *open_native_capture(const char *device, unsigned int rate, uns
         const char *name;
         int direct;
     } cands[] = {
+        {vqe_legacy_output0 && device && !strcmp(device, "multi_capture")
+            ? "plug:multi_capture" : NULL, 0},
         {device, 0},
         {"multi_capture", 0},
         {"dmicarray", 0},
@@ -2391,21 +2418,23 @@ int main(int argc, char **argv) {
 
             const float *vqe0 = NULL;
             size_t vqe0_n = 0;
-            err = vqe_get_out(st.vqe, 6, 0, &vqe0, &vqe0_n);
+            err = vqe_get_out(st.vqe, vqe_legacy_output0 ? 0 : 6, 0, &vqe0, &vqe0_n);
             if (!err && vqe0 && vqe0_n > 0 && vqe0_n <= 4096) {
                 if (vqe0_n != chunk / ratio) st.direct_wake = 0;
                 if (multi_fd >= 0) {
                     const float *bnr = NULL, *sync = NULL;
                     size_t bnr_n = 0, sync_n = 0;
-                    void *e2 = vqe_get_out(st.vqe, 8, 0, &bnr, &bnr_n);
-                    if (e2) {
-                        if (vqe_err_free) vqe_err_free(e2);
-                        bnr = NULL;
-                    }
-                    e2 = vqe_get_out(st.vqe, 2, 0, &sync, &sync_n);
-                    if (e2) {
-                        if (vqe_err_free) vqe_err_free(e2);
-                        sync = NULL;
+                    if (!vqe_legacy_output0) {
+                        void *e2 = vqe_get_out(st.vqe, 8, 0, &bnr, &bnr_n);
+                        if (e2) {
+                            if (vqe_err_free) vqe_err_free(e2);
+                            bnr = NULL;
+                        }
+                        e2 = vqe_get_out(st.vqe, 2, 0, &sync, &sync_n);
+                        if (e2) {
+                            if (vqe_err_free) vqe_err_free(e2);
+                            sync = NULL;
+                        }
                     }
                     send_multi_f32(multi_fd, &multi_dst, multi_len, vqe0,
                                    st.direct_wake ? wake_buf : (bnr && bnr_n == vqe0_n ? bnr : vqe0),
@@ -2417,7 +2446,20 @@ int main(int argc, char **argv) {
                 }
             } else if (err && vqe_err_free) vqe_err_free(err);
 
-            if (raw_fd >= 0) {
+            if (raw_fd >= 0 && vqe_legacy_output0) {
+                // There is no exported raw channel in this layout. Use the actual
+                // first input microphone, not the processed group 0 again.
+                if (in_rate % 16000u == 0) {
+                    const size_t n = chunk / ratio;
+                    for (size_t i = 0; i < n; ++i) {
+                        float sum = 0.0f;
+                        for (unsigned int j = 0; j < ratio; ++j)
+                            sum += mic_buf[(i * ratio + j) * mics];
+                        down_buf[i] = f32_to_s16(sum / (float)ratio);
+                    }
+                    send_pcm_s16(raw_fd, &raw_dst, raw_len, down_buf, n, st.muted);
+                }
+            } else if (raw_fd >= 0) {
                 const float *raw0 = NULL;
                 size_t raw0_n = 0;
                 err = vqe_get_out(st.vqe, 1, 0, &raw0, &raw0_n);

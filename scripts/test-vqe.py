@@ -17,20 +17,26 @@ FRAME = struct.pack("<hh", 1337, -1337) * 80
 QUEUE_LIMIT = int(Path("/proc/sys/net/unix/max_dgram_qlen").read_text()) + 8
 
 
-def check_capture(command, env, folder, mode, raw_only=False, midi=False, playback=False):
+def check_capture(command, env, folder, mode, raw_only=False, midi=False, playback=False, legacy_output0=False):
     log = folder / "capture.log"
     log.write_text("")
     env = dict(env, TEST_VQE_MODE=mode)
-    args = [*command, "--mic-sock", "mic", "--ctl-sock", "ctl", "--raw-sock", "", "--multi-sock", "multi"]
+    args = [*command, "--mic-sock", "mic", "--ctl-sock", "ctl",
+            "--raw-sock", "raw" if legacy_output0 else "", "--multi-sock", "multi"]
+    expected = struct.pack("<hh", 668, -668) * 80 if legacy_output0 else FRAME
     if raw_only:
         args.append("--raw-only")
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as mic, \
             socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as multi, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as raw, \
             socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control, log.open("w") as stderr:
-        for name in ("mic", "multi", "reply"):
+        for name in ("mic", "multi", "raw", "reply"):
             (folder / name).unlink(missing_ok=True)
         mic.bind(str(folder / "mic"))
         multi.bind(str(folder / "multi"))
+        if legacy_output0:
+            raw.bind(str(folder / "raw"))
+            raw.settimeout(2)
         multi.settimeout(2)
         control.bind(str(folder / "reply"))
         mic.settimeout(10)
@@ -40,12 +46,14 @@ def check_capture(command, env, folder, mode, raw_only=False, midi=False, playba
             direct = midi and not playback
             trailer = b"RAW1" if raw_only or mode != "healthy" or direct else b""
             for _ in range(3):
-                assert mic.recv(1024) == FRAME
+                assert mic.recv(1024) == expected
+                if legacy_output0:
+                    assert raw.recv(1024) == FRAME
                 data = multi.recv(1024)
                 assert data[960:] == trailer
                 packet = list(struct.iter_unpack("<hhh", data[:960]))
                 assert len(packet) == 160
-                assert b"".join(struct.pack("<h", a) for a, _, _ in packet) == FRAME
+                assert b"".join(struct.pack("<h", a) for a, _, _ in packet) == expected
                 assert all(a == c for a, _, c in packet)
                 if mode == "healthy" and not raw_only and not direct:
                     assert all(a == b for a, b, _ in packet)
@@ -60,7 +68,10 @@ def check_capture(command, env, folder, mode, raw_only=False, midi=False, playba
                 control.sendto(b"MUTE 1" if muted else b"MUTE 0", str(folder / "ctl"))
                 assert json.loads(control.recv(1024))["ok"]
                 # Discard packets queued before the state change. Check the audio separately from metadata.
-                for stream, size in ((mic, 320), (multi, 960)):
+                streams = [(mic, 320), (multi, 960)]
+                if legacy_output0:
+                    streams.append((raw, 320))
+                for stream, size in streams:
                     for _ in range(QUEUE_LIMIT):
                         data = stream.recv(1024)
                         assert len(data) >= size
@@ -146,6 +157,24 @@ def main():
                 info = json.loads(st.stdout.strip().splitlines()[-1])
                 assert info["ok"] is True and info["abi"] == expected_abi, info
                 check_capture(command, fw_env, folder, "healthy")
+        if not args.firmware:
+            old_fw = folder / "lite" / "libyandex_vqe.so"
+            old_fw.parent.mkdir()
+            subprocess.run(["cc", "-shared", "-fPIC", "-DTEST_VQE_LEGACY2",
+                            "-DTEST_VQE_OUTPUT0", ROOT / "scripts/fixtures/vqe.c",
+                            "-o", old_fw], check=True)
+            old_env = dict(env, JARVIS_EVIL_LIB=str(old_fw.resolve()), TEST_VQE_MODE="healthy")
+            st = subprocess.run([*command, "--selftest"], env=old_env, cwd=tmp,
+                                capture_output=True, text=True, timeout=8)
+            assert st.returncode == 0, (st.returncode, st.stdout, st.stderr)
+            info = json.loads(st.stdout.strip().splitlines()[-1])
+            assert info["ok"] and info["abi"] == "v2" and info["vqe_frames"] == 160, info
+            assert info["raw_frames"] == 0, info
+            assert "legacy VQE output group 0" in st.stderr, st.stderr
+            # 4 physical microphones and 2 zero feedback channels, 16 kHz.
+            pair = b"".join(struct.pack("<6h", *([v] * 4 + [0, 0])) for v in (1337, -1337))
+            (folder / "test.raw").write_bytes(pair * 80 * 5000)
+            check_capture(command, old_env, folder, "healthy", legacy_output0=True)
         if args.midi_firmware or not args.firmware:
             midi = folder / "midi" / "libyandex_vqe.so"
             midi.parent.mkdir()

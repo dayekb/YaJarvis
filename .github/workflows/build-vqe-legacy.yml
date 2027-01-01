@@ -1,0 +1,39 @@
+name: Legacy VQE test build
+on:
+  push:
+    branches: [fix/legacy-vqe-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ALSA runtime and development tools
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Compile and run regression tests
+        run: |
+          gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-vqe station/jarvis_vqe.c -ldl -lm
+          for name in capture_layout ref_pick dead_mics; do
+            gcc -O2 -Wall -Wextra -Werror -Istation -o "/tmp/$name" "station/tests/$name.c" -ldl -lm
+            "/tmp/$name"
+          done
+          python3 scripts/test-vqe.py --helper /tmp/jarvis-vqe
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - name: Build ARMHF helper for glibc 2.30
+        run: |
+          mkdir -p dist-vqe
+          zig cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o dist-vqe/jarvis-vqe-armhf station/jarvis_vqe.c -ldl -lm
+          readelf -h dist-vqe/jarvis-vqe-armhf
+          readelf -h dist-vqe/jarvis-vqe-armhf | grep -q 'Machine:.*ARM'
+          readelf -h dist-vqe/jarvis-vqe-armhf | grep -q 'hard-float ABI'
+          (cd dist-vqe && sha256sum jarvis-vqe-armhf > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-vqe-legacy-armhf
+          path: dist-vqe/*
+          if-no-files-found: error

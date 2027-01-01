@@ -11,6 +11,11 @@
 #define SPEAKERS 4
 #define RATE 96000
 #define FRAMES 480
+#elif defined(TEST_VQE_OUTPUT0)
+#define MICS 4
+#define SPEAKERS 2
+#define RATE 16000
+#define FRAMES 160
 #else
 #define MICS 1
 #define SPEAKERS 0
@@ -32,6 +37,16 @@ uint32_t YandexVqeC_Config_GetInputSamplingRate(void *cfg) { return RATE; }
 uint32_t YandexVqeC_Config_GetOutputSamplingRate(void *cfg) { return 16000; }
 int32_t YandexVqeC_Config_GetInputChunkSize(void *cfg) { return CHUNK; }
 uint32_t YandexVqeC_Config_GetProcessingFrame(void *cfg) { return FRAMES; }
+
+#ifdef TEST_VQE_OUTPUT0
+static int unknown_kind;
+void *YandexVqeC_Config_GetOutputChannelCount(void *cfg, unsigned kind, uint32_t *count) {
+    if (kind == 6) return &unknown_kind;
+    if (kind != 0) abort();
+    *count = 1;
+    return NULL;
+}
+#endif
 
 #if defined(TEST_VQE_LEGACY2)
 void *YandexVqeC_Create(void *cfg, void **out) {
@@ -64,10 +79,19 @@ void *YandexVqeC_Create(void *cfg, const char *models, size_t count, const void 
 void YandexVqeC_Free(void *vqe) {}
 void *YandexVqeC_Process(void *vqe, const float *mic, size_t n, const float *spk, size_t ns) {
     if (n != CHUNK * MICS) abort();
-    for (size_t i = 0; i < FRAMES; ++i) samples[i] = mic[i * MICS * (RATE / 16000)];
+    for (size_t i = 0; i < FRAMES; ++i) {
+        samples[i] = mic[i * MICS * (RATE / 16000)];
+#ifdef TEST_VQE_OUTPUT0
+        samples[i] *= 0.5f;
+#endif
+    }
     return NULL;
 }
 void *YandexVqeC_GetOutputChannelData(void *vqe, unsigned kind, unsigned idx, const float **p, size_t *n) {
+#ifdef TEST_VQE_OUTPUT0
+    // Any unsupported query is a test failure, not a harmless empty channel.
+    if (kind != 0 || idx != 0) abort();
+#endif
     *p = samples;
     *n = FRAMES;
     return NULL;
